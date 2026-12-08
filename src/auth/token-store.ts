@@ -63,8 +63,29 @@ export class TokenStore {
     return this.refreshAndStore(userId, row.refreshTokenEnc);
   }
 
-  private async refreshAndStore(userId: string, encryptedRefreshToken: string): Promise<string> {
-    const refreshed = await this.refresh(decrypt(encryptedRefreshToken, this.keyHex));
+  // WHOOP refresh tokens are single-use: a refresh rotates them, and reusing an old one fails with 400
+  // and can revoke the whole login. Parallel tool calls used to refresh at the same moment with the same
+  // token, so only one refresh per user may run at a time; callers that arrive while it runs share it.
+  private inflight = new Map<string, Promise<string>>();
+
+  private refreshAndStore(userId: string, encryptedRefreshToken: string): Promise<string> {
+    const running = this.inflight.get(userId);
+    if (running) return running;
+    const p = this.doRefresh(userId, encryptedRefreshToken).finally(() => this.inflight.delete(userId));
+    this.inflight.set(userId, p);
+    return p;
+  }
+
+  private async doRefresh(userId: string, encryptedRefreshToken: string): Promise<string> {
+    // re-read: another call may have refreshed and stored a new token since this caller read the row
+    const [row] = await this.db.select().from(schema.whoopTokens)
+      .where(eq(schema.whoopTokens.userId, userId));
+    if (row && row.refreshTokenEnc !== encryptedRefreshToken
+        && row.accessTokenExpiresAt.getTime() - Date.now() > EXPIRY_SKEW_MS) {
+      return decrypt(row.accessTokenEnc, this.keyHex);
+    }
+    const current = row ? row.refreshTokenEnc : encryptedRefreshToken;
+    const refreshed = await this.refresh(decrypt(current, this.keyHex));
     await this.db.update(schema.whoopTokens).set({
       accessTokenEnc: encrypt(refreshed.accessToken, this.keyHex),
       refreshTokenEnc: encrypt(refreshed.refreshToken, this.keyHex),
